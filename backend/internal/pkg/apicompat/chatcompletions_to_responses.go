@@ -18,8 +18,7 @@ type chatMessageContent struct {
 // true. store is always false and reasoning.encrypted_content is always
 // included so that the response translator has full context.
 func ChatCompletionsToResponses(req *ChatCompletionsRequest) (*ResponsesRequest, error) {
-	// Preserve explicit client limits; callers may opt in to an upstream floor.
-	return ChatCompletionsToResponsesWithMinOutputTokens(req, 0)
+	return ChatCompletionsToResponsesWithMinOutputTokens(req, DefaultMinMaxOutputTokens)
 }
 
 // ChatCompletionsToResponsesWithMinOutputTokens converts a Chat Completions
@@ -60,16 +59,16 @@ func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, 
 	out.Store = &storeFalse
 
 	// max_tokens / max_completion_tokens → max_output_tokens, prefer max_completion_tokens
-	var maxTokens *int
+	maxTokens := 0
 	if req.MaxTokens != nil {
-		maxTokens = req.MaxTokens
+		maxTokens = *req.MaxTokens
 	}
 	if req.MaxCompletionTokens != nil {
-		maxTokens = req.MaxCompletionTokens
+		maxTokens = *req.MaxCompletionTokens
 	}
-	if maxTokens != nil {
-		v := *maxTokens
-		if v > 0 && v < minOutputTokens {
+	if maxTokens > 0 {
+		v := maxTokens
+		if v < minOutputTokens {
 			v = minOutputTokens
 		}
 		out.MaxOutputTokens = &v
@@ -93,6 +92,9 @@ func ChatCompletionsToResponsesWithMinOutputTokens(req *ChatCompletionsRequest, 
 	// tools[] and legacy functions[] → ResponsesTool[]
 	if len(req.Tools) > 0 || len(req.Functions) > 0 {
 		out.Tools = convertChatToolsToResponses(req.Tools, req.Functions)
+	}
+	if hasChatWebSearchOptions(req.WebSearchOptions) && !hasResponsesWebSearchTool(out.Tools) {
+		out.Tools = append(out.Tools, ResponsesTool{Type: "web_search"})
 	}
 
 	// tool_choice: strings and Responses-shaped objects pass through; a named
@@ -528,8 +530,12 @@ func convertChatToolsToResponses(tools []ChatTool, functions []ChatFunction) []R
 			})
 			continue
 		}
-		if toolType == "web_search" || toolType == "code_execution" {
-			out = append(out, ResponsesTool{Type: toolType})
+		if strings.HasPrefix(toolType, "web_search") || toolType == "google_search" || toolType == "code_execution" {
+			if strings.HasPrefix(toolType, "web_search") || toolType == "google_search" {
+				out = append(out, ResponsesTool{Type: "web_search"})
+			} else {
+				out = append(out, ResponsesTool{Type: toolType})
+			}
 			continue
 		}
 		if t.Type != "function" || t.Function == nil {
@@ -558,6 +564,21 @@ func convertChatToolsToResponses(tools []ChatTool, functions []ChatFunction) []R
 	}
 
 	return out
+}
+
+func hasChatWebSearchOptions(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	return len(trimmed) > 0 && trimmed != "null" && strings.HasPrefix(trimmed, "{")
+}
+
+func hasResponsesWebSearchTool(tools []ResponsesTool) bool {
+	for _, t := range tools {
+		toolType := strings.ToLower(strings.TrimSpace(t.Type))
+		if strings.HasPrefix(toolType, "web_search") || toolType == "google_search" {
+			return true
+		}
+	}
+	return false
 }
 
 func defaultStrictFalse(src *bool) *bool {

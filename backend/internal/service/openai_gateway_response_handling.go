@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,47 +26,10 @@ import (
 	"go.uber.org/zap"
 )
 
-const openAIResponsesLocalOutputTokenLimitContextKey = "openai_responses_local_output_token_limit"
-
-func setOpenAIResponsesLocalOutputTokenLimit(c *gin.Context, limit *int) {
-	if c == nil {
-		return
-	}
-	c.Set(openAIResponsesLocalOutputTokenLimitContextKey, limit)
-}
-
-func openAIResponsesLocalOutputTokenLimitFromContext(c *gin.Context) *int {
-	if c == nil {
-		return nil
-	}
-	value, exists := c.Get(openAIResponsesLocalOutputTokenLimitContextKey)
-	if !exists {
-		return nil
-	}
-	limit, _ := value.(*int)
-	if limit == nil || *limit <= 0 {
-		return nil
-	}
-	return limit
-}
-
-func openAIResponsesRequestedOutputTokenLimit(body []byte) *int {
-	if len(body) == 0 {
-		return nil
-	}
-	// The Responses-native field is authoritative. Legacy Chat aliases are
-	// accepted only when the native field is absent; max_completion_tokens has
-	// precedence over max_tokens, matching Chat Completions conversion.
-	for _, field := range []string{"max_output_tokens", "max_completion_tokens", "max_tokens"} {
-		value := gjson.GetBytes(body, field)
-		if !value.Exists() || value.Int() <= 0 {
-			continue
-		}
-		limit := int(value.Int())
-		return &limit
-	}
-	return nil
-}
+// errOpenAISSEPanic is delivered through the existing scan-error path when the
+// async SSE reader goroutine panics. It is a plain error: it must not book an
+// upstream account failure or fail over to another account.
+var errOpenAISSEPanic = errors.New("openai SSE reader panicked")
 
 // openaiStreamingResult streaming response result
 type openaiStreamingResult struct {
@@ -95,18 +59,12 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
 	}
-	localOutputTokenLimit := openAIResponsesLocalOutputTokenLimitFromContext(c)
 	firstOutputTimeout := time.Duration(0)
 	if account != nil && account.Platform == PlatformOpenAI {
 		firstOutputTimeout = s.openAIFirstOutputTimeout(reasoningEffort)
 	}
-	if localOutputTokenLimit != nil {
-		// Local enforcement buffers semantic output until the terminal response is
-		// available, so an upstream first-output timeout is not a useful signal.
-		firstOutputTimeout = 0
-	}
 	guardFirstOutput := firstOutputTimeout > 0
-	stageFirstOutput := account != nil && account.Platform == PlatformOpenAI && localOutputTokenLimit == nil
+	stageFirstOutput := account != nil && account.Platform == PlatformOpenAI
 	var attemptResponseHeaders http.Header
 	if stageFirstOutput {
 		if s.responseHeaderFilter != nil {
@@ -311,6 +269,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	suppressCurrentEvent := false
 	var bareErrorPayload []byte
 	bareErrorAccountSideEffectsPending := false
+	afterOutputFailureRecorded := false
 	pendingSSEEventType := ""
 	eventInProgress := false
 	eventStartsClientOutput := false
@@ -394,13 +353,6 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	var createdAtStamper responsesCreatedAtStamper
 	streamOutputAccumulator := apicompat.NewBufferedResponseAccumulator()
 	streamOutputAccumulator.XAIServerSideSearch = account != nil && account.IsGrok()
-	var localStreamAccumulator *openAIResponsesLocalStreamAccumulator
-	if localOutputTokenLimit != nil {
-		localStreamAccumulator = &openAIResponsesLocalStreamAccumulator{
-			model: originalModel,
-			limit: *localOutputTokenLimit,
-		}
-	}
 	streamDoneItems := newResponsesStreamOutputItems()
 	streamImageOutputs := make([]json.RawMessage, 0, 1)
 	streamSeenImages := make(map[string]struct{})
@@ -438,6 +390,13 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		if codexFailureTerminal && sawBareError && !sawResponseFailed && bareErrorAccountSideEffectsPending {
 			s.handleOpenAIStreamTerminalAccountSideEffects(c, account, bareErrorPayload, failedMessage, resp.Header, mappedModel)
 			bareErrorAccountSideEffectsPending = false
+			if !afterOutputFailureRecorded {
+				// The bare error is the only failure signal when the upstream ends
+				// the stream without an authoritative response.failed. Record the
+				// original payload so the post-output failure stays queryable.
+				s.recordOpenAIStreamUpstreamError(c, account, false, upstreamRequestID, openAIStreamFailedAfterOutputKind, bareErrorPayload, failedMessage)
+				afterOutputFailureRecorded = true
+			}
 		}
 		if codexFailureTerminal && sawBareError && !sawResponseFailed && !clientDisconnected {
 			applyAttemptResponseHeaders()
@@ -512,6 +471,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			result, err := finalizeStream()
 			return result, err, true
 		}
+		if errors.Is(scanErr, errOpenAISSEPanic) {
+			return resultWithUsage(), errOpenAISSEPanic, true
+		}
 		// 客户端断开/取消请求时，上游读取往往会返回 context canceled。
 		// /v1/responses 的 SSE 事件必须符合 OpenAI 协议；这里不注入自定义 error event，避免下游 SDK 解析失败。
 		if errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) {
@@ -530,7 +492,12 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			if errText := strings.TrimSpace(scanErr.Error()); errText != "" {
 				msg += ": " + errText
 			}
-			return resultWithUsage(), s.newOpenAIStreamFailoverError(c, account, false, upstreamRequestID, nil, msg), true
+			failoverErr := s.newOpenAIStreamFailoverError(c, account, false, upstreamRequestID, nil, msg)
+			// A reset/EOF before the first client byte is the shared-connection
+			// incident from #8933, not an account failure: Forward replays it once
+			// on the same account instead of switching accounts.
+			failoverErr.ConnectionResetBeforeOutput = isOpenAIUpstreamConnectionResetError(scanErr)
+			return resultWithUsage(), failoverErr, true
 		}
 		// 客户端已断开时，上游出错仅影响体验，不影响计费；返回已收集 usage
 		if clientDisconnected {
@@ -574,16 +541,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				writeKeepaliveDirect(line + "\n")
 				return
 			}
-			if localOutputTokenLimit != nil && eventType != "error" && eventType != "response.failed" {
-				// The terminal data payload is self-describing. Suppress upstream event
-				// headers and all semantic deltas until that payload is available.
-				suppressCurrentEvent = true
-			}
 		}
 		// Extract data from SSE line (supports both "data: " and "data:" formats)
 		if data, ok := extractOpenAISSEDataLine(line); ok {
 			dataBytes := []byte(data)
-			usageDataBytes := dataBytes
 			eventType := effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
 			if keepaliveEventDirect || forwardsKeepaliveDirect(eventType) {
 				keepaliveEventDirect = true
@@ -608,12 +569,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			}
 			observer.ObserveOpenAI(dataBytes, eventType)
 			// 初始上游 data 的 type 只解析一次：原始值保持终止事件的精确匹配，规范化值供后续分支复用。
-			isActualTerminal := openAIStreamEventTypeIsTerminal(eventType)
-			if (localOutputTokenLimit != nil && isActualTerminal) ||
-				(localOutputTokenLimit == nil && openAIStreamEventIsTerminalWithType(data, eventType)) {
+			if openAIStreamEventIsTerminalWithType(data, eventType) {
 				sawTerminalEvent = true
 				terminalEventType = eventType
-				if localOutputTokenLimit == nil && strings.TrimSpace(data) == "[DONE]" {
+				if strings.TrimSpace(data) == "[DONE]" {
 					terminalEventType = "[DONE]"
 				}
 			}
@@ -672,12 +631,13 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 					} else {
 						s.handleOpenAIStreamTerminalAccountSideEffects(c, account, dataBytes, failedMessage, resp.Header, mappedModel)
 						bareErrorAccountSideEffectsPending = false
-					}
-					if eventType == "response.failed" {
-						// Once semantic output is committed, failover replay is unsafe. Keep
-						// the terminal event on the existing stream, but retain the upstream
-						// request ID and payload for operations diagnostics.
-						s.recordOpenAIStreamUpstreamError(c, account, false, upstreamRequestID, "stream_failed", dataBytes, failedMessage)
+						if !afterOutputFailureRecorded {
+							// Once semantic output is committed, failover replay is unsafe. Keep
+							// the terminal event on the existing stream, but retain the upstream
+							// request ID and payload for operations diagnostics.
+							s.recordOpenAIStreamUpstreamError(c, account, false, upstreamRequestID, openAIStreamFailedAfterOutputKind, dataBytes, failedMessage)
+							afterOutputFailureRecorded = true
+						}
 					}
 				}
 				if !outputStarted {
@@ -733,28 +693,14 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				line = "data: " + data
 				eventType = effectiveOpenAISSEEventType(dataBytes, eventType)
 			}
-			if localStreamAccumulator == nil {
-				if imageOutput, ok := extractImageGenerationOutputFromSSEData(dataBytes, streamSeenImages); ok {
-					streamImageOutputs = append(streamImageOutputs, imageOutput)
-				}
-				streamDoneItems.Observe(dataBytes)
-			} else if accumulateErr := localStreamAccumulator.Observe(eventType, dataBytes); accumulateErr != nil {
-				streamEarlyErr = fmt.Errorf("accumulate bounded local Responses stream: %w", accumulateErr)
-				return
+			if imageOutput, ok := extractImageGenerationOutputFromSSEData(dataBytes, streamSeenImages); ok {
+				streamImageOutputs = append(streamImageOutputs, imageOutput)
 			}
-			if localStreamAccumulator == nil && responsesStreamEventMayContributeToOutput(eventType) {
+			streamDoneItems.Observe(dataBytes)
+			if responsesStreamEventMayContributeToOutput(eventType) {
 				var streamEvent apicompat.ResponsesStreamEvent
 				if err := json.Unmarshal(dataBytes, &streamEvent); err == nil {
 					streamOutputAccumulator.ProcessEvent(&streamEvent)
-				}
-			}
-			if localStreamAccumulator != nil && isActualTerminal {
-				boundedAccumulator := localStreamAccumulator.BufferedResponseAccumulator()
-				if normalizedData, normalized := normalizeResponsesStreamingTerminalOutput(dataBytes, boundedAccumulator, newResponsesStreamOutputItems(), nil); normalized {
-					dataBytes = normalizedData
-					data = string(normalizedData)
-					line = "data: " + data
-					eventType = effectiveOpenAISSEEventType(dataBytes, eventType)
 				}
 			}
 			if normalizedData, normalized := normalizeResponsesStreamingTerminalOutput(dataBytes, streamOutputAccumulator, streamDoneItems, streamImageOutputs); normalized {
@@ -762,29 +708,6 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				data = string(normalizedData)
 				line = "data: " + data
 				eventType = effectiveOpenAISSEEventType(dataBytes, eventType)
-			}
-			if localOutputTokenLimit != nil {
-				switch eventType {
-				case "response.completed", "response.done", "response.incomplete":
-					limitedData, changed, limitErr := applyOpenAIResponsesStreamingLocalOutputTokenLimit(dataBytes, originalModel, *localOutputTokenLimit)
-					if limitErr != nil {
-						streamEarlyErr = fmt.Errorf("enforce local streaming output token limit: %w", limitErr)
-						return
-					}
-					if changed {
-						dataBytes = limitedData
-						data = string(limitedData)
-						line = "data: " + data
-						eventType = effectiveOpenAISSEEventType(dataBytes, eventType)
-					}
-					suppressCurrentEvent = false
-				case "error", "response.failed":
-					// Preserve the existing upstream error handling path.
-				case "[DONE]":
-					suppressCurrentEvent = false
-				default:
-					suppressCurrentEvent = true
-				}
 			}
 			restoredData, restoreErr := restoreGrokResponsesClientToolPayload(c, dataBytes)
 			if restoreErr != nil {
@@ -835,10 +758,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			if startsClientOutput && !openAIStreamEventTypeIsTerminal(eventType) {
 				responsesSemanticOutputSeen = true
 			}
-			// OpenAI Responses streams that terminate with an empty
-			// response.completed (no output, no usage, no error, nothing sent
-			// to the client) are silent upstream refusals: fail over instead of
-			// recording a successful 0/0 usage turn (issue #5009). Grok
+			// OpenAI Responses streams that terminate with a
+			// response.completed carrying no visible output (no message text,
+			// no tool call, possibly reasoning items only) are silent upstream
+			// refusals: fail over instead of recording a successful empty
+			// turn (issues #5009, #8966). Grok
 			// subscriptions behind vendor gateways show the same silent-refusal
 			// shape on /v1/responses (forwardGrokResponses reaches this same
 			// handler), so cover PlatformGrok too — the passthrough-path guard
@@ -875,7 +799,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				firstTokenMs = &ms
 				stopFirstOutputTimer()
 			}
-			s.parseSSEUsageBytesWithType(usageDataBytes, eventType, usage)
+			s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
 			return
 		}
 
@@ -1031,6 +955,15 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	go func(scanBuf *sseScannerBuf64K) {
 		defer putSSEScannerBuf64K(scanBuf)
 		defer close(events)
+		// Must run before close(events): LIFO; a send on a closed channel would panic.
+		defer func() {
+			recovered := recover()
+			if recovered == nil {
+				return
+			}
+			logger.LegacyPrintf("service.openai_gateway", "OpenAI SSE reader panic: account=%d model=%s error=%v\n%s", account.ID, originalModel, recovered, debug.Stack())
+			_ = sendEvent(scanEvent{err: errOpenAISSEPanic})
+		}()
 		for documentScanner.Scan() {
 			atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
 			if !sendEvent(scanEvent{line: documentScanner.Text()}) {
@@ -1559,13 +1492,23 @@ func extractOpenAIUsageFromJSONBytes(body []byte) (OpenAIUsage, bool) {
 }
 
 // openAIResponsesCompletedEventIsEmpty reports whether a response.completed /
-// response.done SSE payload carries no usage, no error and no output items.
-// The accumulated usage is consulted too, because OpenAI may deliver usage on
-// an earlier event. An empty terminal event after a stream with no semantic
-// output is treated as a silent upstream refusal (issue #5009).
+// response.done SSE payload carries no visible output and no error. Emptiness is
+// classified by the terminal output items, not by usage: reasoning tokens are
+// billing-only, so a completion whose output holds nothing but reasoning items
+// is a silent empty turn (issue #8966). Usage is only a fallback for payloads
+// that carry no output items (missing, null or empty array), because OpenAI may
+// deliver usage on an earlier event and such partial terminal events must not
+// be failed over as empty. An empty terminal event after a stream with no
+// semantic output is treated as a silent upstream refusal (issues #5009, #7774).
 func openAIResponsesCompletedEventIsEmpty(data []byte, usage *OpenAIUsage) bool {
 	if len(data) == 0 || !gjson.ValidBytes(data) {
 		return false
+	}
+	if openAIResponsesCompletedHasError(data) {
+		return false
+	}
+	if output, ok := openAIResponsesCompletedOutput(data); ok && len(output.Array()) > 0 {
+		return !openAIResponsesOutputHasVisibleProduct(output)
 	}
 	if usage != nil && (usage.InputTokens > 0 || usage.OutputTokens > 0 ||
 		usage.ImageInputTokens > 0 || usage.ImageOutputTokens > 0 ||
@@ -1575,13 +1518,105 @@ func openAIResponsesCompletedEventIsEmpty(data []byte, usage *OpenAIUsage) bool 
 	if gjson.GetBytes(data, "usage").Exists() || gjson.GetBytes(data, "response.usage").Exists() {
 		return false
 	}
-	if gjson.GetBytes(data, "error").Exists() || gjson.GetBytes(data, "response.error").Exists() {
-		return false
-	}
-	if output := gjson.GetBytes(data, "response.output"); output.Exists() && output.IsArray() && len(output.Array()) > 0 {
-		return false
-	}
 	return true
+}
+
+// openAIResponsesCompletedHasError reports whether the terminal event carries a
+// real error. The documented completed event can include "error": null; a JSON
+// null (or an empty object/string) is not an error and must not hide an empty
+// turn from the caller.
+func openAIResponsesCompletedHasError(data []byte) bool {
+	for _, path := range []string{"error", "response.error"} {
+		errValue := gjson.GetBytes(data, path)
+		if !errValue.Exists() {
+			continue
+		}
+		switch errValue.Type {
+		case gjson.Null:
+			continue
+		case gjson.JSON:
+			if errValue.IsObject() && len(errValue.Map()) == 0 {
+				continue
+			}
+			return true
+		case gjson.String:
+			if strings.TrimSpace(errValue.String()) == "" {
+				continue
+			}
+			return true
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// openAIResponsesCompletedOutput locates the terminal output array. OpenAI
+// nests it under response.output; some compatible upstreams emit it at the top
+// level, mirroring the usage lookup in openAIResponsesCompletedEventIsEmpty.
+func openAIResponsesCompletedOutput(data []byte) (gjson.Result, bool) {
+	for _, path := range []string{"response.output", "output"} {
+		if output := gjson.GetBytes(data, path); output.IsArray() {
+			return output, true
+		}
+	}
+	return gjson.Result{}, false
+}
+
+// openAIResponsesOutputHasVisibleProduct reports whether the terminal output
+// contains an item the downstream client can consume. Reasoning items never
+// count, even with encrypted content or a non-empty summary: only a message
+// body, a tool call, an image and similar products make a response complete.
+// Unknown item types count as visible so payloads this gateway does not model
+// are never failed over as empty.
+func openAIResponsesOutputHasVisibleProduct(output gjson.Result) bool {
+	for _, item := range output.Array() {
+		if !item.IsObject() {
+			return true
+		}
+		switch strings.TrimSpace(item.Get("type").String()) {
+		case "reasoning":
+			continue
+		case "message":
+			if openAIResponsesMessageItemHasVisibleText(item) {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// openAIResponsesMessageItemHasVisibleText reports whether an assistant message
+// item carries text or a refusal the client can render. A message with empty
+// content is still an empty turn.
+func openAIResponsesMessageItemHasVisibleText(item gjson.Result) bool {
+	if text := item.Get("text"); text.Exists() && strings.TrimSpace(text.String()) != "" {
+		return true
+	}
+	content := item.Get("content")
+	if !content.Exists() || content.Type == gjson.Null {
+		return false
+	}
+	if content.Type == gjson.String {
+		return strings.TrimSpace(content.String()) != ""
+	}
+	for _, part := range content.Array() {
+		switch strings.TrimSpace(part.Get("type").String()) {
+		case "output_text", "text":
+			if strings.TrimSpace(part.Get("text").String()) != "" {
+				return true
+			}
+		case "refusal":
+			if strings.TrimSpace(part.Get("refusal").String()) != "" {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 func mergeHostedImageGenToolUsage(imageGen gjson.Result, usage *OpenAIUsage) {
@@ -1828,12 +1863,6 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		observer.ObserveOpenAI(body, strings.TrimSpace(gjson.GetBytes(body, "type").String()))
 	}
 
-	// Detect SSE responses for ALL account types via Content-Type header.
-	// Some OpenAI-compatible upstreams (including other sub2api instances)
-	// may return SSE even when stream=false was requested.
-	if isEventStreamResponse(resp.Header) {
-		return s.handleSSEToJSON(resp, c, account, body, originalModel, mappedModel)
-	}
 	// bodyLooksLikeSSE is a line-level heuristic: real SSE framing requires
 	// "data:"/"event:" field names at the very start of a physical line. A
 	// plain bytes.Contains scan would also match ordinary JSON responses
@@ -1841,6 +1870,22 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 	// "event:" (e.g. compact tool output), causing those JSON bodies to be
 	// misrouted into handleSSEToJSON and lose their usage accounting.
 	bodyLooksLikeSSE := bodyHasSSEFraming(body)
+
+	// Detect SSE responses for ALL account types via Content-Type header.
+	// Some OpenAI-compatible upstreams (including other sub2api instances)
+	// may return SSE even when stream=false was requested.
+	if isEventStreamResponse(resp.Header) {
+		// The header can also be wrong the other way: a complete JSON document
+		// may arrive with text/event-stream. Prefer the body when it carries
+		// usage; otherwise the SSE bridge records the request with zero usage
+		// (#9267).
+		if bodyLooksLikeSSE {
+			return s.handleSSEToJSON(resp, c, account, body, originalModel, mappedModel)
+		}
+		if _, usageOK := extractOpenAIUsageFromJSONBytes(body); !usageOK {
+			return s.handleSSEToJSON(resp, c, account, body, originalModel, mappedModel)
+		}
+	}
 
 	// For OAuth accounts, also fall back to a body-content heuristic because
 	// the upstream may omit the Content-Type header while still sending SSE.
@@ -1866,11 +1911,6 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 	}
 	usage := &usageValue
 	logOpenAISuccessMissingUsage(ctx, c, account, resp, usage, "json", false)
-	// Preserve billing/analytics counters from the unmodified upstream body.
-	// Client-facing local token enforcement may remove non-text output items.
-	imageCount := countOpenAIResponseImageOutputsFromJSONBytes(body)
-	imageOutputSizes := collectOpenAIResponseImageOutputSizesFromJSONBytes(body)
-	searchCount := countGrokNativeSearchCallsFromJSONBytes(body)
 
 	// Replace model in response if needed
 	if originalModel != mappedModel {
@@ -1891,14 +1931,6 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 	body = restoreCodexToolNamesFromContext(c, body)
 	body = restoreOpenAIResponsesInstructionsEchoInResponse(c, body)
 	body = ensureOpenAIResponseObjectCreatedAt(body)
-	if limit := openAIResponsesLocalOutputTokenLimitFromContext(c); limit != nil {
-		if limitedBody, changed, limitErr := applyOpenAIResponsesLocalOutputTokenLimit(body, originalModel, *limit); limitErr != nil {
-			logger.L().Warn("openai responses: failed to enforce local output token limit",
-				zap.Error(limitErr), zap.String("model", originalModel), zap.Int("limit", *limit))
-		} else if changed {
-			body = limitedBody
-		}
-	}
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	// Codex 协议要求 /responses/compact JSON 响应携带 x-codex-turn-state
 	// （codex-api/src/endpoint/compact.rs 从响应头捕获），显式回传。
@@ -1910,6 +1942,14 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 			contentType = upstreamType
 		}
 	}
+	// The body was accepted as JSON above, so a text/event-stream declaration
+	// on the upstream response would make clients parse the JSON as SSE.
+	// Set the header explicitly: c.Data keeps an existing Content-Type that
+	// WriteFilteredHeaders copied from the upstream.
+	if isEventStreamResponse(resp.Header) {
+		contentType = "application/json"
+		c.Writer.Header().Set("Content-Type", contentType)
+	}
 
 	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
 		c.Data(resp.StatusCode, contentType, body)
@@ -1919,9 +1959,9 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		OpenAIUsage:      usage,
 		usage:            usage,
 		responseID:       extractOpenAIResponseIDFromJSONBytes(body),
-		imageCount:       imageCount,
-		imageOutputSizes: imageOutputSizes,
-		searchCount:      searchCount,
+		imageCount:       countOpenAIResponseImageOutputsFromJSONBytes(body),
+		imageOutputSizes: collectOpenAIResponseImageOutputSizesFromJSONBytes(body),
+		searchCount:      countGrokNativeSearchCallsFromJSONBytes(body),
 	}, nil
 }
 
@@ -2004,14 +2044,6 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 		restoredBody = restoreCodexToolNamesFromContext(c, restoredBody)
 		restoredBody = restoreOpenAIResponsesInstructionsEchoInResponse(c, restoredBody)
 		body = ensureOpenAIResponseObjectCreatedAt(restoredBody)
-		if limit := openAIResponsesLocalOutputTokenLimitFromContext(c); limit != nil {
-			if limitedBody, changed, limitErr := applyOpenAIResponsesLocalOutputTokenLimit(body, originalModel, *limit); limitErr != nil {
-				logger.L().Warn("openai responses SSE bridge: failed to enforce local output token limit",
-					zap.Error(limitErr), zap.String("model", originalModel), zap.Int("limit", *limit))
-			} else if changed {
-				body = limitedBody
-			}
-		}
 	} else {
 		if originalModel != mappedModel {
 			bodyText = s.replaceModelInSSEBody(bodyText, mappedModel, originalModel)
@@ -2045,248 +2077,6 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 		imageOutputSizes: collectOpenAIImageOutputSizesFromSSEBody(bodyText),
 		searchCount:      countGrokNativeSearchCallsFromSSEBody(bodyText),
 	}, nil
-}
-
-func applyOpenAIResponsesLocalOutputTokenLimit(body []byte, model string, limit int) ([]byte, bool, error) {
-	if len(body) == 0 || limit <= 0 {
-		return body, false, nil
-	}
-	var response map[string]any
-	if err := decodeOpenAIJSONUseNumber(body, &response); err != nil {
-		return body, false, err
-	}
-	output, _ := response["output"].([]any)
-	usage, _ := response["usage"].(map[string]any)
-	upstreamOutputTokens := openAIJSONInt(usage["output_tokens"])
-	if upstreamOutputTokens == 0 {
-		upstreamOutputTokens = openAIJSONInt(usage["completion_tokens"])
-	}
-	outputDetails, _ := usage["output_tokens_details"].(map[string]any)
-	reasoningTokens := openAIJSONInt(outputDetails["reasoning_tokens"])
-	overLimit := upstreamOutputTokens > limit
-
-	codec, err := openAIInputTokensCodecForModel(model)
-	if err != nil {
-		return body, false, err
-	}
-	reasoningBudget := min(reasoningTokens, limit)
-	if reasoningTokens == 0 {
-		for _, rawItem := range output {
-			item, _ := rawItem.(map[string]any)
-			if firstNonEmptyString(item["type"]) != "reasoning" {
-				continue
-			}
-			for _, rawSummary := range anySlice(item["summary"]) {
-				summary, _ := rawSummary.(map[string]any)
-				count, countErr := codec.Count(firstNonEmptyString(summary["text"]))
-				if countErr != nil {
-					return body, false, countErr
-				}
-				reasoningBudget = min(reasoningBudget+count, limit)
-			}
-		}
-	}
-	reasoningRemaining := reasoningBudget
-	visibleRemaining := max(limit-reasoningBudget, 0)
-	for _, rawItem := range output {
-		item, _ := rawItem.(map[string]any)
-		switch firstNonEmptyString(item["type"]) {
-		case "reasoning":
-			for _, rawSummary := range anySlice(item["summary"]) {
-				summary, _ := rawSummary.(map[string]any)
-				text := firstNonEmptyString(summary["text"])
-				truncated, kept, didTruncate, truncateErr := truncateOpenAIOutputTextToTokens(text, model, reasoningRemaining)
-				if truncateErr != nil {
-					return body, false, truncateErr
-				}
-				if didTruncate {
-					summary["text"] = truncated
-					overLimit = true
-				}
-				reasoningRemaining = max(reasoningRemaining-kept, 0)
-			}
-		case "message":
-			for _, rawPart := range anySlice(item["content"]) {
-				part, _ := rawPart.(map[string]any)
-				if firstNonEmptyString(part["type"]) != "output_text" {
-					continue
-				}
-				text := firstNonEmptyString(part["text"])
-				truncated, kept, didTruncate, truncateErr := truncateOpenAIOutputTextToTokens(text, model, visibleRemaining)
-				if truncateErr != nil {
-					return body, false, truncateErr
-				}
-				if didTruncate {
-					part["text"] = truncated
-					overLimit = true
-				}
-				visibleRemaining = max(visibleRemaining-kept, 0)
-			}
-		}
-	}
-	if !overLimit {
-		return body, false, nil
-	}
-	filtered := output[:0]
-	for _, rawItem := range output {
-		item, _ := rawItem.(map[string]any)
-		switch firstNonEmptyString(item["type"]) {
-		case "reasoning":
-			// encrypted_content cannot be safely truncated and may represent hidden
-			// reasoning beyond the client budget. Keep only the budgeted summary.
-			delete(item, "encrypted_content")
-			filtered = append(filtered, rawItem)
-		case "message":
-			item["status"] = "incomplete"
-			content := anySlice(item["content"])
-			budgetedContent := content[:0]
-			for _, rawPart := range content {
-				part, _ := rawPart.(map[string]any)
-				if firstNonEmptyString(part["type"]) == "output_text" {
-					budgetedContent = append(budgetedContent, rawPart)
-				}
-			}
-			item["content"] = budgetedContent
-			filtered = append(filtered, rawItem)
-		}
-	}
-	response["output"] = filtered
-	response["status"] = "incomplete"
-	response["incomplete_details"] = map[string]any{"reason": "max_output_tokens"}
-	if usage != nil {
-		clientOutputTokens := min(upstreamOutputTokens, limit)
-		if upstreamOutputTokens <= 0 {
-			clientOutputTokens = limit
-		}
-		usage["output_tokens"] = clientOutputTokens
-		inputTokens := openAIJSONInt(usage["input_tokens"])
-		if inputTokens == 0 {
-			inputTokens = openAIJSONInt(usage["prompt_tokens"])
-		}
-		usage["total_tokens"] = inputTokens + clientOutputTokens
-		if outputDetails != nil && reasoningTokens > 0 {
-			outputDetails["reasoning_tokens"] = min(reasoningTokens, clientOutputTokens)
-		}
-	}
-	limited, err := json.Marshal(response)
-	if err != nil {
-		return body, false, err
-	}
-	return limited, true, nil
-}
-
-func applyOpenAIResponsesStreamingLocalOutputTokenLimit(data []byte, model string, limit int) ([]byte, bool, error) {
-	if len(data) == 0 || limit <= 0 {
-		return data, false, nil
-	}
-	var event map[string]any
-	if err := decodeOpenAIJSONUseNumber(data, &event); err != nil {
-		return data, false, err
-	}
-	response, ok := event["response"].(map[string]any)
-	if !ok || response == nil {
-		return data, false, nil
-	}
-	responseBody, err := json.Marshal(response)
-	if err != nil {
-		return data, false, err
-	}
-	limitedResponse, changed, err := applyOpenAIResponsesLocalOutputTokenLimit(responseBody, model, limit)
-	if err != nil || !changed {
-		return data, false, err
-	}
-	var limited map[string]any
-	if err := decodeOpenAIJSONUseNumber(limitedResponse, &limited); err != nil {
-		return data, false, err
-	}
-	event["type"] = "response.incomplete"
-	event["response"] = limited
-	limitedEvent, err := json.Marshal(event)
-	if err != nil {
-		return data, false, err
-	}
-	return limitedEvent, true, nil
-}
-
-type openAIResponsesLocalStreamAccumulator struct {
-	model          string
-	limit          int
-	reasoning      strings.Builder
-	text           strings.Builder
-	reasoningCount int
-	textCount      int
-}
-
-func (a *openAIResponsesLocalStreamAccumulator) Observe(eventType string, data []byte) error {
-	if a == nil || a.limit <= 0 || len(data) == 0 {
-		return nil
-	}
-	eventType = strings.TrimSpace(eventType)
-	var target *strings.Builder
-	var current *int
-	switch eventType {
-	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
-		target, current = &a.reasoning, &a.reasoningCount
-	case "response.output_text.delta":
-		target, current = &a.text, &a.textCount
-	default:
-		return nil
-	}
-	delta := gjson.GetBytes(data, "delta").String()
-	if delta == "" {
-		return nil
-	}
-	otherCount := a.textCount
-	if target == &a.text {
-		otherCount = a.reasoningCount
-	}
-	budget := a.limit - otherCount
-	if budget <= 0 {
-		return nil
-	}
-	candidate := target.String() + delta
-	prefix, kept, _, err := truncateOpenAIOutputTextToTokens(candidate, a.model, budget)
-	if err != nil {
-		return err
-	}
-	target.Reset()
-	_, _ = target.WriteString(prefix)
-	*current = kept
-	return nil
-}
-
-func (a *openAIResponsesLocalStreamAccumulator) BufferedResponseAccumulator() *apicompat.BufferedResponseAccumulator {
-	acc := apicompat.NewBufferedResponseAccumulator()
-	if a == nil {
-		return acc
-	}
-	if a.reasoning.Len() > 0 {
-		acc.ProcessEvent(&apicompat.ResponsesStreamEvent{Type: "response.reasoning_summary_text.delta", Delta: a.reasoning.String()})
-	}
-	if a.text.Len() > 0 {
-		acc.ProcessEvent(&apicompat.ResponsesStreamEvent{Type: "response.output_text.delta", Delta: a.text.String()})
-	}
-	return acc
-}
-
-func openAIJSONInt(value any) int {
-	switch typed := value.(type) {
-	case json.Number:
-		parsed, _ := strconv.Atoi(typed.String())
-		return parsed
-	case float64:
-		return int(typed)
-	case int:
-		return typed
-	case int64:
-		return int(typed)
-	}
-	return 0
-}
-
-func anySlice(value any) []any {
-	items, _ := value.([]any)
-	return items
 }
 
 func extractOpenAISSETerminalEvent(body string) (string, []byte, bool) {
@@ -2376,6 +2166,59 @@ func buildOpenAIResponseFailedSSE(responseID, model string, createdAt int64, sou
 	return "event: response.failed\ndata: " + string(payload) + "\n\n"
 }
 
+var openAISafetyReviewDetailPaths = []string{"response.error.misalignment", "error.misalignment"}
+
+// stripOpenAISafetyReviewDetailsForClient removes the upstream safety-review body
+// from a client-visible response.failed / error event. A shared OAuth account can
+// return an explanation that belongs to another downstream user's session; the
+// stable status, code and message are kept. Other payloads are returned as-is
+// without allocation. The bool is false only when the delete itself failed.
+func stripOpenAISafetyReviewDetailsForClient(payload []byte) ([]byte, bool) {
+	if !bytes.Contains(payload, []byte("misalignment")) {
+		return payload, true
+	}
+	return stripOpenAISafetyReviewDetailsForClientEvent(payload, gjson.GetBytes(payload, "type").String())
+}
+
+// stripOpenAISafetyReviewDetailsForClientEvent strips using an already resolved
+// event type, so SSE frames whose data omits "type" (the event: line names it)
+// are still covered.
+func stripOpenAISafetyReviewDetailsForClientEvent(payload []byte, eventType string) ([]byte, bool) {
+	if eventType != "response.failed" && eventType != "error" {
+		return payload, true
+	}
+	if !bytes.Contains(payload, []byte("misalignment")) {
+		return payload, true
+	}
+	updated := payload
+	for _, path := range openAISafetyReviewDetailPaths {
+		if !gjson.GetBytes(updated, path).Exists() {
+			continue
+		}
+		next, err := sjson.DeleteBytes(updated, path)
+		if err != nil {
+			return payload, false
+		}
+		updated = next
+	}
+	return updated, true
+}
+
+// stripOpenAISafetyReviewDetailsFromFailedResponseForClient is the non-streaming
+// counterpart: payload is a bare Responses object, stripped only when failed.
+func stripOpenAISafetyReviewDetailsFromFailedResponseForClient(payload []byte) []byte {
+	if !bytes.Contains(payload, []byte("misalignment")) ||
+		gjson.GetBytes(payload, "status").String() != "failed" ||
+		!gjson.GetBytes(payload, "error.misalignment").Exists() {
+		return payload
+	}
+	next, err := sjson.DeleteBytes(payload, "error.misalignment")
+	if err != nil {
+		return payload
+	}
+	return next
+}
+
 func sanitizeOpenAIResponseFailedEventForClient(payload []byte, eventType string, clientOutputStarted bool) ([]byte, bool) {
 	eventType = strings.TrimSpace(eventType)
 	isFailedEvent := eventType == "response.failed"
@@ -2389,6 +2232,11 @@ func sanitizeOpenAIResponseFailedEventForClient(payload []byte, eventType string
 	if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(updated); changed {
 		updated = rewritten
 	}
+	next, ok := stripOpenAISafetyReviewDetailsForClientEvent(updated, eventType)
+	if !ok {
+		return payload, false
+	}
+	updated = next
 	if !isFailedEvent {
 		return updated, !bytes.Equal(updated, payload)
 	}
