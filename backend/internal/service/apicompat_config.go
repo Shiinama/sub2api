@@ -13,9 +13,7 @@ func configuredMinOutputTokens(cfg *config.Config) int {
 }
 
 func chatCompletionsToResponses(cfg *config.Config, req *apicompat.ChatCompletionsRequest) (*apicompat.ResponsesRequest, error) {
-	// Explicit Chat Completions output limits must not be raised by an upstream
-	// compatibility floor, including on streaming requests.
-	return apicompat.ChatCompletionsToResponses(req)
+	return apicompat.ChatCompletionsToResponsesWithMinOutputTokens(req, configuredMinOutputTokens(cfg))
 }
 
 func settingServiceConfig(settingService *SettingService) *config.Config {
