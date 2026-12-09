@@ -30,7 +30,7 @@ func TestGenericGatewayOllamaCloudPricingPreflight(t *testing.T) {
 
 	c, rec := newCtx("/v1/messages")
 	_, _, err := svc.buildUpstreamRequest(context.Background(), c, ollama,
-		[]byte(`{"model":"unpriced-ollama-model","max_tokens":8,"messages":[]}`), "sk-ollama", "apikey", "unpriced-ollama-model", false, false)
+		[]byte(`{"model":"unpriced-ollama-model","max_tokens":8,"messages":[]}`), "sk-ollama", "apikey", "unpriced-ollama-model", false, claudeUpstreamForwardingMode{})
 	require.Error(t, err)
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 	require.Equal(t, "error", gjson.GetBytes(rec.Body.Bytes(), "type").String(), "Anthropic 入站使用 Anthropic 错误信封")
@@ -38,7 +38,7 @@ func TestGenericGatewayOllamaCloudPricingPreflight(t *testing.T) {
 
 	c, rec = newCtx("/v1/responses")
 	_, _, err = svc.buildUpstreamRequest(context.Background(), c, ollama,
-		[]byte(`{"model":"unpriced-ollama-model","max_tokens":8,"messages":[]}`), "sk-ollama", "apikey", "unpriced-ollama-model", false, false)
+		[]byte(`{"model":"unpriced-ollama-model","max_tokens":8,"messages":[]}`), "sk-ollama", "apikey", "unpriced-ollama-model", false, claudeUpstreamForwardingMode{})
 	require.Error(t, err)
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 	require.False(t, gjson.GetBytes(rec.Body.Bytes(), "type").Exists(), "OpenAI 入站使用 OpenAI 错误信封")

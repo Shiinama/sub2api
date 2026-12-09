@@ -569,7 +569,7 @@ func TestAnthropicProtocolUpstreamTargetURL_AdaptiveAndAnthropicProtocolNoBeta(t
 	build := func(credentials map[string]any, extra map[string]any) (*http.Request, error) {
 		account := newAdaptiveAnthropicBaseAccount(46001, PlatformKimi, credentials, extra)
 		c, _ := newForwardTestContext()
-		req, _, err := svc.buildUpstreamRequest(context.Background(), c, account, body, "upstream-key", "apikey", "claude-sonnet-4-5", false, false)
+		req, _, err := svc.buildUpstreamRequest(context.Background(), c, account, body, "upstream-key", "apikey", "claude-sonnet-4-5", false, claudeUpstreamForwardingMode{})
 		return req, err
 	}
 
@@ -615,7 +615,7 @@ func TestAnthropicProtocolUpstreamTargetURL_AdaptiveAndAnthropicProtocolNoBeta(t
 		"api_base_urls": map[string]any{"anthropic": "https://ollama.com"},
 	}, nil)
 	c, _ := newForwardTestContext()
-	req, wireBody, err := svc.buildUpstreamRequest(context.Background(), c, account, ollamaBody, "upstream-key", "apikey", "deepseek-v4", false, false)
+	req, wireBody, err := svc.buildUpstreamRequest(context.Background(), c, account, ollamaBody, "upstream-key", "apikey", "deepseek-v4", false, claudeUpstreamForwardingMode{})
 	require.NoError(t, err)
 	require.Equal(t, "https://ollama.com/v1/messages", req.URL.String())
 	require.Empty(t, req.URL.RawQuery)
@@ -637,7 +637,7 @@ func TestAnthropicProtocolUpstreamTargetURL_ClassicAnthropicKeepsBeta(t *testing
 
 	// messages：beta=true + x-api-key。
 	c, _ := newForwardTestContext()
-	req, _, err := svc.buildUpstreamRequest(context.Background(), c, account, body, "anthropic-key", "apikey", "claude-sonnet-4-5", false, false)
+	req, _, err := svc.buildUpstreamRequest(context.Background(), c, account, body, "anthropic-key", "apikey", "claude-sonnet-4-5", false, claudeUpstreamForwardingMode{})
 	require.NoError(t, err)
 	require.Equal(t, upstreamURL+"/v1/messages?beta=true", req.URL.String())
 	require.Equal(t, "beta=true", req.URL.RawQuery)
@@ -646,7 +646,7 @@ func TestAnthropicProtocolUpstreamTargetURL_ClassicAnthropicKeepsBeta(t *testing
 
 	// count_tokens：beta=true + x-api-key。
 	c, _ = newForwardTestContext()
-	ctReq, _, err := svc.buildCountTokensRequest(context.Background(), c, account, body, "anthropic-key", "apikey", "claude-sonnet-4-5", false)
+	ctReq, _, err := svc.buildCountTokensRequest(context.Background(), c, account, body, "anthropic-key", "apikey", "claude-sonnet-4-5", claudeUpstreamForwardingMode{})
 	require.NoError(t, err)
 	require.Equal(t, upstreamURL+"/v1/messages/count_tokens?beta=true", ctReq.URL.String())
 	require.Equal(t, "anthropic-key", ctReq.Header.Get("x-api-key"))
@@ -666,7 +666,7 @@ func TestAnthropicProtocolUpstreamTargetURL_ClassicAnthropicKeepsBeta(t *testing
 		"api_base_urls": map[string]any{"anthropic": upstreamURL},
 	}, map[string]any{anthropicAPIKeyAuthSchemeExtraKey: AnthropicAPIKeyAuthSchemeAuthorizationBearer})
 	c, _ = newForwardTestContext()
-	adaptiveCTReq, _, err := svc.buildCountTokensRequest(context.Background(), c, adaptiveAccount, body, "upstream-key", "apikey", "my-model", false)
+	adaptiveCTReq, _, err := svc.buildCountTokensRequest(context.Background(), c, adaptiveAccount, body, "upstream-key", "apikey", "my-model", claudeUpstreamForwardingMode{})
 	require.NoError(t, err)
 	require.Equal(t, upstreamURL+"/v1/messages/count_tokens", adaptiveCTReq.URL.String())
 	require.Empty(t, adaptiveCTReq.URL.RawQuery)

@@ -329,7 +329,7 @@ func TestAuditR6_OAuthGPTOSS_TagRestriction_AdminGates_MonitorAndCyber(t *testin
 	req, _, err := (&GatewayService{}).buildUpstreamRequest(
 		context.Background(), nil,
 		&Account{ID: 99, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-live"}},
-		[]byte(`{"model":"gpt-5.4","messages":[]}`), "sk-live", "apikey", "gpt-5.4", false, false,
+		[]byte(`{"model":"gpt-5.4","messages":[]}`), "sk-live", "apikey", "gpt-5.4", false, claudeUpstreamForwardingMode{},
 	)
 	require.Error(t, err)
 	require.Nil(t, req)
