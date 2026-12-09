@@ -20,7 +20,7 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-const nonStreamingLunaResponse = `{"id":"resp_luna_nonstream","object":"response","model":"gpt-5.6-luna","status":"completed","instructions":"You are a coding assistant.\nAnswer the user clearly.","output":[{"id":"msg_luna","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello","annotations":[]}]}],"usage":{"input_tokens":13,"output_tokens":5,"total_tokens":18,"input_tokens_details":{"cached_tokens":3}}}`
+const nonStreamingLunaResponse = `{"id":"resp_luna_nonstream","object":"response","created_at":1700000000,"model":"gpt-5.6-luna","status":"completed","instructions":"You are a coding assistant.\nAnswer the user clearly.","output":[{"id":"msg_luna","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello","annotations":[]}]}],"usage":{"input_tokens":13,"output_tokens":5,"total_tokens":18,"input_tokens_details":{"cached_tokens":3}}}`
 
 func TestOpenAINonStreamingResponses_TerminalOnlySSE(t *testing.T) {
 	gin.SetMode(gin.TestMode)

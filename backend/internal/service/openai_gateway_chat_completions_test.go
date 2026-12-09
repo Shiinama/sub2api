@@ -1008,7 +1008,7 @@ func TestForwardAsChatCompletions_OAuthNormalizesJSONSchemaAdditionalProperties(
 	require.False(t, gjson.GetBytes(upstreamBody, "text.format.schema.additionalProperties").Bool())
 	require.True(t, gjson.GetBytes(upstreamBody, "text.format.schema.properties.person.additionalProperties").Exists())
 	require.False(t, gjson.GetBytes(upstreamBody, "text.format.schema.properties.person.additionalProperties").Bool())
-	require.False(t, gjson.GetBytes(upstreamBody, "text.format.strict").Exists())
+	require.Equal(t, gjson.False, gjson.GetBytes(upstreamBody, "text.format.strict").Type)
 	require.Equal(t, int64(2), gjson.GetBytes(upstreamBody, "text.format.schema.required.#").Int())
 	require.False(t, gjson.GetBytes(upstreamBody, "max_output_tokens").Exists())
 }
