@@ -532,6 +532,23 @@ func (s *BillingService) initFallbackPricing() {
 		SupportsCacheBreakdown: false,
 	}
 
+	// Keep the same input, output and cache-read rates as the bundled catalog.
+	s.fallbackPrices["gemini-2.5-flash"] = &ModelPricing{
+		InputPricePerToken:     0.30e-6,
+		OutputPricePerToken:    2.50e-6,
+		CacheReadPricePerToken: 0.03e-6,
+	}
+	s.fallbackPrices["gemini-3.1-flash-lite"] = pricingWithPriorityMultiplier(&ModelPricing{
+		InputPricePerToken:     0.25e-6,
+		OutputPricePerToken:    1.50e-6,
+		CacheReadPricePerToken: 0.025e-6,
+	}, 1.8)
+	s.fallbackPrices["gemini-4-neon"] = pricingWithPriorityMultiplier(&ModelPricing{
+		InputPricePerToken:     3e-6,
+		OutputPricePerToken:    15e-6,
+		CacheReadPricePerToken: 0.15e-6,
+	}, 1.8)
+
 	// Gemini 4 Argon (Google AI pricing: $4 input / $20 output / $0.20 cached
 	// input per MTok; Priority is 1.8x). One rate covers every prompt length.
 	// Antigravity's -high/-low/-medium aliases are matched below so unavailable
@@ -1308,8 +1325,9 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 	if strings.Contains(modelLower, "gemini-3.8-flash") || strings.Contains(modelLower, "gemini-3-8-flash") {
 		return s.fallbackPrices["gemini-3.8-flash"]
 	}
-	if normalizeGeminiThinkingTierAlias(lastSegment(strings.TrimSpace(modelLower))) == "gemini-4-carbon" {
-		return s.fallbackPrices["gemini-4-carbon"]
+	switch base := normalizeGeminiPricingAlias(lastSegment(strings.TrimSpace(modelLower))); base {
+	case "gemini-2.5-flash", "gemini-3.1-flash-lite", "gemini-4-carbon", "gemini-4-neon":
+		return s.fallbackPrices[base]
 	}
 	// Cyber 变体按独立条目匹配，须先于 "gemini-4-argon" 判断。
 	if strings.Contains(modelLower, "gemini-4-argon-cyber") {

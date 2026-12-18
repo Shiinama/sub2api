@@ -26,7 +26,7 @@ func TestGeminiCarbonPricingAliases(t *testing.T) {
 	tier := &LiteLLMModelPricing{InputCostPerToken: 3e-6}
 	svc.pricingData["gemini-4-carbon-high"] = tier
 	require.Same(t, tier, svc.GetIdentifiedModelPricing("gemini-4-carbon-high"))
-	require.Equal(t, "gemini-4-carbon-cyber", normalizeGeminiThinkingTierAlias("gemini-4-carbon-cyber"))
+	require.Equal(t, "gemini-4-carbon-cyber", normalizeGeminiPricingAlias("gemini-4-carbon-cyber"))
 }
 
 func TestGeminiCarbonFallbackBilling(t *testing.T) {

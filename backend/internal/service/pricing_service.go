@@ -1452,11 +1452,9 @@ func (s *PricingService) buildModelLookupCandidates(modelLower string) []string 
 	}
 	normalized := normalizeModelNameForPricing(modelLower)
 
-	// A tier-specific entry should take precedence when the pricing catalog gains
-	// one later. Antigravity's Gemini thinking tiers share the base rate,
-	// so the normalized base remains the fallback after the exact aliases.
+	// An explicit alias price takes precedence over its base model rate.
 	candidates := rawCandidates
-	if isAntigravityThinkingTierAlias(lastSegment(modelLower)) {
+	if isAntigravityPricingAlias(lastSegment(modelLower)) {
 		candidates = append(candidates, normalized)
 	} else {
 		// Prefer canonical model names for all other aliases (including models/xxx).
@@ -1512,7 +1510,7 @@ func normalizeModelNameForPricing(model string) string {
 		}
 		return canonical
 	}
-	return normalizeAntigravityClaudeTierAlias(normalizeGeminiThinkingTierAlias(model))
+	return normalizeAntigravityClaudeTierAlias(normalizeGeminiPricingAlias(model))
 }
 
 // normalizeAntigravityClaudeTierAlias maps Antigravity's Claude 5.5 thinking-tier
@@ -1531,17 +1529,22 @@ func normalizeAntigravityClaudeTierAlias(model string) string {
 	return model
 }
 
-// isAntigravityThinkingTierAlias reports whether model is an Antigravity
-// Gemini or Claude thinking-tier alias of a priced base model.
-func isAntigravityThinkingTierAlias(model string) bool {
-	return normalizeGeminiThinkingTierAlias(model) != model || normalizeAntigravityClaudeTierAlias(model) != model
+// isAntigravityPricingAlias reports whether an exact price should precede a shared rate.
+func isAntigravityPricingAlias(model string) bool {
+	return normalizeGeminiPricingAlias(model) != model || normalizeAntigravityClaudeTierAlias(model) != model
 }
 
-// normalizeGeminiThinkingTierAlias maps Antigravity's Gemini thinking-tier
-// model IDs to the public base model. The tier controls reasoning behavior, not
-// the published token rate, so this keeps -high/-low/-medium and -tiered
-// requests on the corresponding base model's price card.
-func normalizeGeminiThinkingTierAlias(model string) string {
+// normalizeGeminiPricingAlias only affects billing, never the upstream model ID.
+func normalizeGeminiPricingAlias(model string) string {
+	switch model {
+	case "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh":
+		return "gemini-4-neon"
+	case "gemini-2.5-flash-thinking":
+		return "gemini-2.5-flash"
+	case "tab_flash_lite_preview":
+		// Local pricing policy for the Antigravity tab completion model.
+		return "gemini-3.1-flash-lite"
+	}
 	for _, baseModel := range []string{"gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash", "gemini-4-argon", "gemini-4-carbon"} {
 		for _, tier := range []string{"-high", "-low", "-medium", "-tiered"} {
 			if model == baseModel+tier {
