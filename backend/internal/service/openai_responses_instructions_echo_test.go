@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -121,30 +122,31 @@ func TestOpenAIResponsesInstructionsEchoRestoreHelpers(t *testing.T) {
 	require.Equal(t, event, restoreOpenAIResponsesInstructionsEchoInEvent(c, event), "a new attempt clears the previous restore value")
 }
 
-func TestOpenAIGatewayService_OAuthPassthrough_CodexBlankInstructionsForwardedAsIs(t *testing.T) {
+func TestOpenAIGatewayService_OAuthPassthrough_CodexInvalidInstructionsUseFallbackAndRestoreEcho(t *testing.T) {
 	for _, raw := range []string{`""`, `" "`, `{"text":"x"}`} {
 		t.Run(raw, func(t *testing.T) {
-			upstream := instructionsEchoUpstream(raw)
+			upstream := instructionsEchoUpstream(`"` + instructionsEchoMarker + `"`)
 			result, rec, err := instructionsEchoForward(t, instructionsEchoOAuthAccount(true), upstream,
 				`{"model":"gpt-5.3-codex","stream":true,"instructions":`+raw+`,"input":[{"type":"message","role":"user","content":"Hi"}]}`)
 			require.NoError(t, err)
 			require.NotNil(t, result)
 			require.Equal(t, http.StatusOK, rec.Code)
-			require.JSONEq(t, raw, gjson.GetBytes(upstream.lastBody, "instructions").Raw)
+			require.Equal(t, openai.GPTInstructions, gjson.GetBytes(upstream.lastBody, "instructions").String())
+			require.JSONEq(t, raw, sseResponseInstructions(t, rec.Body.String(), "response.created").Raw)
 			require.JSONEq(t, raw, sseResponseInstructions(t, rec.Body.String(), "response.completed").Raw)
 		})
 	}
 }
 
-func TestOpenAIGatewayService_OAuthPassthrough_MissingInstructionsForwardedWithoutField(t *testing.T) {
-	upstream := instructionsEchoUpstream("null")
+func TestOpenAIGatewayService_OAuthPassthrough_MissingInstructionsUseFallbackAndRestoreNull(t *testing.T) {
+	upstream := instructionsEchoUpstream(`"` + instructionsEchoMarker + `"`)
 	result, rec, err := instructionsEchoForward(t, instructionsEchoOAuthAccount(true), upstream,
 		`{"model":"gpt-6.1-sol","stream":true,"input":[{"type":"message","role":"user","content":"Hi"}]}`)
 	require.NoError(t, err)
 	require.NotNil(t, result)
-	require.False(t, gjson.GetBytes(upstream.lastBody, "instructions").Exists())
-	require.Equal(t, gjson.Null, sseResponseInstructions(t, rec.Body.String(), "response.created").Type)
-	require.Equal(t, gjson.Null, sseResponseInstructions(t, rec.Body.String(), "response.completed").Type)
+	require.Equal(t, openai.GPTInstructions, gjson.GetBytes(upstream.lastBody, "instructions").String())
+	require.Equal(t, "null", sseResponseInstructions(t, rec.Body.String(), "response.created").Raw)
+	require.Equal(t, "null", sseResponseInstructions(t, rec.Body.String(), "response.completed").Raw)
 }
 
 func TestOpenAIGatewayService_OAuthPassthrough_InjectedCodexInstructionsEchoRestored(t *testing.T) {
