@@ -980,7 +980,7 @@ func TestForwardAsChatCompletions_OAuthJsonObjectKeepsSystemMessageInInput(t *te
 	require.Equal(t, 2, strings.Count(string(upstreamBody), systemPrompt))
 }
 
-func TestForwardAsChatCompletions_OAuthStripsUnsupportedUpstreamTokenLimits(t *testing.T) {
+func TestForwardAsChatCompletions_OAuthNormalizesSmallTokenLimitsToDefaultFloor(t *testing.T) {
 	tests := []struct {
 		name  string
 		field string
@@ -996,7 +996,7 @@ func TestForwardAsChatCompletions_OAuthStripsUnsupportedUpstreamTokenLimits(t *t
 
 			upstreamBody := forwardOAuthChatCompletionsForUpstreamBody(t, body)
 
-			require.False(t, gjson.GetBytes(upstreamBody, "max_output_tokens").Exists())
+			require.Equal(t, int64(128), gjson.GetBytes(upstreamBody, "max_output_tokens").Int())
 			require.False(t, gjson.GetBytes(upstreamBody, "max_tokens").Exists())
 			require.False(t, gjson.GetBytes(upstreamBody, "max_completion_tokens").Exists())
 		})
@@ -1015,7 +1015,7 @@ func TestForwardAsChatCompletions_OAuthNormalizesJSONSchemaAdditionalProperties(
 	require.False(t, gjson.GetBytes(upstreamBody, "text.format.schema.properties.person.additionalProperties").Bool())
 	require.Equal(t, gjson.False, gjson.GetBytes(upstreamBody, "text.format.strict").Type)
 	require.Equal(t, int64(2), gjson.GetBytes(upstreamBody, "text.format.schema.required.#").Int())
-	require.False(t, gjson.GetBytes(upstreamBody, "max_output_tokens").Exists())
+	require.Equal(t, int64(3000), gjson.GetBytes(upstreamBody, "max_output_tokens").Int())
 }
 
 func TestForwardAsChatCompletions_OAuthKeepsMixedSystemContentInInput(t *testing.T) {

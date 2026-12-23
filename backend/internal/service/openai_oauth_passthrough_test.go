@@ -821,7 +821,7 @@ func TestOpenAIGatewayService_NativeOAuth_NamespaceNonStreamingResponse(t *testi
 	require.Contains(t, rec.Body.String(), `"namespace":"collaboration"`)
 }
 
-func TestOpenAIGatewayService_NativeOAuth_ReturnsUpstreamOutputForUnsupportedLimit(t *testing.T) {
+func TestOpenAIGatewayService_NativeOAuth_PreservesOutputAndUsageWhenUpstreamExceedsLimit(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -852,7 +852,7 @@ func TestOpenAIGatewayService_NativeOAuth_ReturnsUpstreamOutputForUnsupportedLim
 
 	require.NoError(t, err)
 	require.NotNil(t, result)
-	require.False(t, gjson.GetBytes(upstream.lastBody, "max_output_tokens").Exists())
+	require.Equal(t, int64(5), gjson.GetBytes(upstream.lastBody, "max_output_tokens").Int())
 	require.Equal(t, 64, result.Usage.OutputTokens, "billing must retain real upstream usage")
 	require.Equal(t, 1, result.ImageCount, "image billing must use the original upstream response")
 	require.Equal(t, []string{"1024x1024"}, result.ImageOutputSizes)
@@ -920,7 +920,7 @@ func TestOpenAIGatewayService_OAuthOutputLimitFlushesBeforeTerminal(t *testing.T
 			require.Contains(t, output, `"type":"response.completed"`)
 			require.NotContains(t, output, "response.incomplete")
 			require.Equal(t, tt.passthrough, c.GetBool("openai_passthrough"))
-			require.Equal(t, tt.passthrough, gjson.GetBytes(upstream.lastBody, "max_output_tokens").Exists())
+			require.Equal(t, int64(1), gjson.GetBytes(upstream.lastBody, "max_output_tokens").Int())
 		})
 	}
 }
